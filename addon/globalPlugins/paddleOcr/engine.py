@@ -153,19 +153,22 @@ class OcrEngine:
 		self._reuse = reuse
 		self._seen = None
 
-	def recognize(self, bgr):
-		"""Returns a list of lines; a line is a list of words {x, y, width, height, text, charEdges}."""
+	def recognize(self, bgr, *, takeOwnership=False):
+		"""Returns lines of words with x, y, width, height, text and charEdges.
+
+		With takeOwnership=True the caller must not modify bgr after recognition.
+		"""
 		h, w = bgr.shape[:2]
 		# Taken away first: after a failed run the next one starts from scratch.
 		prev, self._seen = self._seen, None
 		diff = rowsChanged = None
 		if prev is not None and prev.bgr.shape == bgr.shape:
+			if np.array_equal(prev.bgr, bgr):
+				self._seen = prev
+				return _copy_lines(prev.lines)
 			# True where the image changed, the three channels of a pixel side by side.
 			diff = np.not_equal(prev.bgr, bgr).reshape(h, w * 3)
 			rowsChanged = diff.any(axis=1)
-			if not rowsChanged.any():
-				self._seen = prev
-				return _copy_lines(prev.lines)
 		else:
 			prev = None
 		parts = None
@@ -184,6 +187,7 @@ class OcrEngine:
 			old, new = _changed_groups(prev.boxes, boxes, diff)
 			kept = [(prev.boxes[i], prev.reads[i]) for i in old]
 			boxes = [boxes[i] for i in new]
+		prev = diff = rowsChanged = None
 		reads = [read for _box, read in kept] + self._rec.read(bgr, boxes)
 		boxes = [box for box, _read in kept] + boxes
 		# Copies: the text fixes change the words, and the reads may be used again.
@@ -191,8 +195,7 @@ class OcrEngine:
 		_pick_twin_script(items)
 		lines = _group_lines(items)
 		if self._reuse and h * w <= REUSE_MAX_PIXELS:
-			# A copy: the caller may change its array, and a changed image must not look unchanged.
-			self._seen = _Seen(bgr.copy(), parts, boxes, reads, _copy_lines(lines))
+			self._seen = _Seen(bgr if takeOwnership else bgr.copy(), parts, boxes, reads, _copy_lines(lines))
 		return lines
 
 	# --- detector ---
@@ -344,20 +347,23 @@ class Reader:
 		for ch, t in [*chars, (" ", steps)]:
 			if ch == " ":
 				if cur:
-					cur = self._fix_mixed_script(cur, prob)
 					wx0 = x0 + int(cur[0][1] * toBox)
-					wx1 = min(x1, x0 + math.ceil((cur[-1][1] + 1) * toBox))
+					if wx0 >= x1:
+						cur = []
+						continue
+					cur = self._fix_mixed_script(cur, prob)
+					wx1 = min(x1, max(wx0 + 1, x0 + math.ceil((cur[-1][1] + 1) * toBox)))
 					# Where each character starts, plus the word's end: a character ends halfway between
 					# the CTC steps where it and the next one were read. Approximate (a step is 2-3 screen
 					# pixels), but enough to put the mouse on a character. Kept monotonic and inside the word.
 					edges = [wx0]
 					for (_c, ta), (_d, tb) in itertools.pairwise(cur):
 						edges.append(min(wx1, max(edges[-1], x0 + int((ta + tb + 1) / 2 * toBox))))
-					edges.append(max(edges[-1], wx0 + max(1, wx1 - wx0)))
+					edges.append(wx1)
 					word = {
 						"x": wx0,
 						"y": y0,
-						"width": max(1, wx1 - wx0),
+						"width": wx1 - wx0,
 						"height": y1 - y0,
 						"text": _fix_case(_fix_il("".join(c for c, _t in cur))),
 						# One more than the characters of the text; the result checks this, since a text fix
@@ -572,17 +578,21 @@ def rgbToBgr(rgb, alpha, width, height):
 	"""Picture from the clipboard (wx.Image: RGB bytes, alpha bytes or None) → BGR image for the engine.
 	Transparent parts become white: dark text on a transparent background would otherwise
 	be black on black."""
-	img = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3)
-	if alpha is not None:
-		# In place, in 16-bit integers: float math on a 12-megapixel photo peaked at ~370 MB, this at ~160 MB.
-		a = np.frombuffer(alpha, dtype=np.uint8).reshape(height, width, 1).astype(np.uint16)
-		out = img.astype(np.uint16)
-		out *= a
-		a = 255 * (255 - a) + 127
-		out += a
-		out //= 255
-		img = out.astype(np.uint8)
-	return np.ascontiguousarray(img[:, :, ::-1])
+	img = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3)[:, :, ::-1]
+	if alpha is None:
+		return np.ascontiguousarray(img)
+	alpha = np.frombuffer(alpha, dtype=np.uint8).reshape(height, width, 1)
+	out = np.empty((height, width, 3), dtype=np.uint8)
+	# Only the current stripe needs 16-bit intermediates.
+	for top in range(0, height, 512):
+		rows = slice(top, top + 512)
+		a = alpha[rows].astype(np.uint16)
+		stripe = img[rows].astype(np.uint16)
+		stripe *= a
+		stripe += 255 * (255 - a) + 127
+		stripe //= 255
+		out[rows] = stripe
+	return out
 
 
 def _script(c):
@@ -847,9 +857,7 @@ def _changed_groups(old, new, diff):
 	"""
 	boxes = np.array([*old, *new], dtype=np.int32).reshape(-1, 4)
 	x0, y0, x1, y1 = boxes.T
-	dx = np.minimum.outer(x1, x1) - np.maximum.outer(x0, x0)
-	dy = np.minimum.outer(y1, y1) - np.maximum.outer(y0, y0)
-	linked = (dx > 0) & (2 * dy >= np.minimum.outer(y1 - y0, y1 - y0))
+	h = y1 - y0
 	group = list(range(len(boxes)))
 
 	def root(i):
@@ -858,8 +866,19 @@ def _changed_groups(old, new, diff):
 			i = group[i]
 		return i
 
-	for i, j in zip(*np.nonzero(np.triu(linked, 1)), strict=True):
-		group[root(int(j))] = root(int(i))
+	# Use one vectorized block for small sets; bound the pairwise buffers for large ones.
+	block = 512 if len(boxes) <= 512 else 256
+	for start in range(0, len(boxes), block):
+		a = slice(start, start + block)
+		for other in range(start, len(boxes), block):
+			b = slice(other, other + block)
+			dx = np.minimum.outer(x1[a], x1[b]) - np.maximum.outer(x0[a], x0[b])
+			dy = np.minimum.outer(y1[a], y1[b]) - np.maximum.outer(y0[a], y0[b])
+			linked = (dx > 0) & (2 * dy >= np.minimum.outer(h[a], h[b]))
+			if start == other:
+				linked = np.triu(linked, 1)
+			for i, j in zip(*np.nonzero(linked), strict=True):
+				group[root(other + int(j))] = root(start + int(i))
 	changed = set()
 	for i, (bx0, by0, bx1, by1) in enumerate(boxes.tolist()):
 		if diff[by0:by1, 3 * bx0 : 3 * bx1].any():

@@ -85,3 +85,6 @@ msgstr "Объект за пределами экрана. Прокрутите 
 
 msgid "The clipboard is busy, try again in a moment"
 msgstr "Буфер обмена занят, повторите через мгновение"
+
+msgid "The image is too large to recognize"
+msgstr "Картинка слишком большая для распознавания"

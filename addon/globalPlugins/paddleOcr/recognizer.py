@@ -23,6 +23,8 @@ addonHandler.initTranslation()
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _MODELS = os.path.join(_DIR, "models")
+# Limit for clipboard pictures so a huge image cannot exhaust NVDA's memory (40 MP covers 8K).
+CLIPBOARD_MAX_PIXELS = 40_000_000
 # Language → (detector, recognizer). The detector is shared. The internal keys stay "en" and "ru"
 # so that saved settings keep working; for the user these are the Latin and Cyrillic modes.
 # "en" is the best model for Latin script; CJK is banned for it, otherwise icons are read as "平".
@@ -187,11 +189,14 @@ CLICK_SETTLE_MS = 300
 # Where the mouse was before the clicks, while its return is pending, and when the last click was:
 # quick repeated clicks must return it to the user's place, not to the previous click point.
 _mouseHome = None
+_mouseTarget = None
 _lastClick = 0.0
 
 
 def _returnMouse():
-	global _mouseHome
+	global _mouseHome, _mouseTarget
+	if _mouseHome is None:
+		return
 	import core
 	import winUser
 
@@ -199,8 +204,21 @@ def _returnMouse():
 	if wait > 0:
 		core.callLater(int(wait * 1000) + 1, _returnMouse)
 		return
-	winUser.setCursorPos(*_mouseHome)
-	_mouseHome = None
+	try:
+		if tuple(winUser.getCursorPos()) == _mouseTarget:
+			winUser.setCursorPos(*_mouseHome)
+	finally:
+		_mouseHome = _mouseTarget = None
+
+
+def shutdown():
+	global _engine, _engineKey, _mouseHome, _mouseTarget
+	_mouseHome = _mouseTarget = None
+	if _runLock.acquire(blocking=False):
+		try:
+			_engine = _engineKey = None
+		finally:
+			_runLock.release()
 
 
 def _withNavigator(obj, func):
@@ -266,7 +284,7 @@ class PaddleTextInfo(LwrTextInfo):
 		import mouseHandler
 		import winUser
 
-		global _mouseHome, _lastClick
+		global _mouseHome, _mouseTarget, _lastClick
 		# The middle of the word, not of the character at the cursor: on small buttons, links and dense
 		# lists the middle is surely inside the element.
 		point = self._wordRect(self.bookmark.startOffset).center
@@ -275,6 +293,7 @@ class PaddleTextInfo(LwrTextInfo):
 			core.callLater(CLICK_SETTLE_MS, _returnMouse)
 		_lastClick = time.monotonic()
 		winUser.setCursorPos(point.x, point.y)
+		_mouseTarget = (point.x, point.y)
 		if kind == "right":
 			mouseHandler.doSecondaryClick()
 		else:
@@ -307,26 +326,26 @@ class PaddleResult(LinesWordsResult):
 		return PaddleTextInfo(obj, position, self)
 
 
+def isBusy():
+	return _runLock.locked()
+
+
 def recognizeImage(rgb, alpha, width, height, onDone):
 	"""Recognizes a picture that is not on the screen (the clipboard) in a background thread.
 	rgb, alpha: as wx.Image gives them (alpha may be None). onDone(lines or exception) is called from
 	that thread. Returns False, starting nothing, while another recognition is running."""
-	if not _runLock.acquire(blocking=False):
-		return False
-	lang = getLanguage()
-	key = (lang, _charset(lang))
-	if _engine is None or _engineKey != key:
-		# Translators: Spoken once, while OCR models are loaded for the first recognition.
-		ui.message(_("Loading OCR models"))
 
 	def run():
+		nonlocal rgb, alpha
 		try:
 			start = time.perf_counter()
 			eng = _getEngine(key)
 			loaded = time.perf_counter()
 			from . import engine
 
-			result = eng.recognize(engine.rgbToBgr(rgb, alpha, width, height))
+			bgr = engine.rgbToBgr(rgb, alpha, width, height)
+			rgb = alpha = None
+			result = eng.recognize(bgr, takeOwnership=True)
 			# Numbers only, never the recognized text (see PaddleOcr._run).
 			log.debug(
 				f"Paddle OCR: clipboard, {key[0]} ({key[1]}), {width}x{height}, {len(result)} lines, "
@@ -342,7 +361,18 @@ def recognizeImage(rgb, alpha, width, height, onDone):
 			_runLock.release()
 		onDone(result)
 
-	threading.Thread(target=run, name="paddleOcr", daemon=True).start()
+	if not _runLock.acquire(blocking=False):
+		return False
+	try:
+		lang = getLanguage()
+		key = (lang, _charset(lang))
+		if _engine is None or _engineKey != key:
+			# Translators: Spoken once, while OCR models are loaded for the first recognition.
+			ui.message(_("Loading OCR models"))
+		threading.Thread(target=run, name="paddleOcr", daemon=True).start()
+	except BaseException:
+		_runLock.release()
+		raise
 	return True
 
 
@@ -456,12 +486,16 @@ class PaddleOcr(ContentRecognizer):
 			self._current = token
 			self._started = time.monotonic()
 			self._fromCommand = self._inCommand
-		threading.Thread(
-			target=self._run,
-			args=(buf, imageInfo, onResult, token, key),
-			name="paddleOcr",
-			daemon=True,
-		).start()
+		try:
+			threading.Thread(
+				target=self._run,
+				args=(buf, imageInfo, onResult, token, key),
+				name="paddleOcr",
+				daemon=True,
+			).start()
+		except BaseException:
+			self._take(token)
+			raise
 
 	def _run(self, buf, imageInfo, onResult, token, key):
 		# A previous recognition stuck in the model keeps the lock: do not wait for it forever.
@@ -482,7 +516,8 @@ class PaddleOcr(ContentRecognizer):
 				from . import engine
 
 				bgr = engine.bgraToBgr(buf, imageInfo.recogWidth, imageInfo.recogHeight)
-				lines = eng.recognize(bgr)
+				buf = None
+				lines = eng.recognize(bgr, takeOwnership=True)
 				# Only with the NVDA log level set to debug: to compare speed on other computers.
 				# Numbers only, never the recognized text.
 				log.debug(

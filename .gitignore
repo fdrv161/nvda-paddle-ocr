@@ -18,5 +18,6 @@ addon/globalPlugins/paddleOcr/models/
 # Свои скриншоты для замеров: только локально
 tests/screens/
 .chttoo/
-# План разработки: только локально
+# План разработки и локальная история: только локально
 PLAN.md
+claude-history.md

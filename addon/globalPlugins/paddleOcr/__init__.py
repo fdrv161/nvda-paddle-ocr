@@ -21,7 +21,15 @@ from gui.settingsDialogs import NVDASettingsDialog, SettingsPanel
 from scriptHandler import script
 
 # recognizer.py is light: it loads the heavy libraries and models only on the first recognition.
-from .recognizer import LANGUAGES, PaddleResult, getLanguage, languageName
+from .recognizer import (
+	CLIPBOARD_MAX_PIXELS,
+	LANGUAGES,
+	PaddleResult,
+	getLanguage,
+	isBusy,
+	languageName,
+	shutdown,
+)
 
 addonHandler.initTranslation()
 
@@ -54,6 +62,7 @@ class _ClipboardBusy(Exception):
 def _clipboardImage():
 	"""A wx.Image from the clipboard: a copied picture or the first copied file if it is a picture.
 	None if there is neither; _ClipboardBusy if the clipboard cannot be opened."""
+	path = None
 	if not wx.TheClipboard.Open():
 		raise _ClipboardBusy
 	try:
@@ -66,15 +75,15 @@ def _clipboardImage():
 		if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
 			files = wx.FileDataObject()
 			if wx.TheClipboard.GetData(files):
-				for path in files.GetFilenames()[:1]:
-					# CanRead looks at the file without showing wx error messages for non-pictures.
-					if wx.Image.CanRead(path):
-						with wx.LogNull():
-							image = wx.Image(path)
-						if image.IsOk():
-							return image
+				path = next(iter(files.GetFilenames()), None)
 	finally:
 		wx.TheClipboard.Close()
+	# CanRead looks at the file without showing wx errors for non-pictures.
+	if path and wx.Image.CanRead(path):
+		with wx.LogNull():
+			image = wx.Image(path)
+		if image.IsOk():
+			return image
 	return None
 
 
@@ -138,9 +147,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().__init__()
 		# Create the recognizer on the first command so NVDA startup is not slowed down.
 		self._recognizer = None
+		self._terminated = False
 		NVDASettingsDialog.categoryClasses.append(PaddleOcrPanel)
 
 	def terminate(self):
+		self._terminated = True
+		if self._recognizer is not None:
+			self._recognizer.cancel()
+		shutdown()
 		self._bindResultGestures(False)
 		if PaddleOcrPanel in NVDASettingsDialog.categoryClasses:
 			NVDASettingsDialog.categoryClasses.remove(PaddleOcrPanel)
@@ -207,6 +221,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def script_recognizeClipboardImage(self, gesture):
 		from .recognizer import recognizeImage
 
+		if isBusy():
+			# Translators: Spoken when the recognition command is pressed while another is running.
+			ui.message(_("Recognition in progress"))
+			return
 		try:
 			image = _clipboardImage()
 		except _ClipboardBusy:
@@ -217,12 +235,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# Translators: Spoken when the clipboard has no picture to recognize.
 			ui.message(_("There is no image or image file on the clipboard"))
 			return
+		width, height = image.GetWidth(), image.GetHeight()
+		if width * height > CLIPBOARD_MAX_PIXELS:
+			# Translators: Spoken when the clipboard image has too many pixels to recognize safely.
+			ui.message(_("The image is too large to recognize"))
+			return
 		alpha = bytes(image.GetAlpha()) if image.HasAlpha() else None
 		started = recognizeImage(
 			bytes(image.GetData()),
 			alpha,
-			image.GetWidth(),
-			image.GetHeight(),
+			width,
+			height,
 			lambda result: wx.CallAfter(self._showClipboardText, result),
 		)
 		if not started:
@@ -231,6 +254,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ui.message(_("Recognition in progress"))
 
 	def _showClipboardText(self, result):
+		if self._terminated:
+			return
 		from .recognizer import MissingRuntimeError
 
 		if isinstance(result, MissingRuntimeError):

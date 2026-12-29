@@ -125,7 +125,8 @@ class _FakeEngine:
 		def __init__(self, *args, allowed=None, **kwargs):
 			_FakeEngine.built.append(allowed)
 
-		def recognize(self, bgr):
+		def recognize(self, bgr, takeOwnership=False):
+			assert takeOwnership is True
 			assert _FakeEngine.gate.wait(WAIT)
 			return [LINE]
 
@@ -519,6 +520,43 @@ def test_click_in_word_middle_then_mouse_returns(rec, monkeypatch):
 	assert _cursor == [500, 600]
 
 
+def test_mouse_not_returned_if_user_moved_it(rec, monkeypatch):
+	_textInfo(rec, 0).activate()
+	_setCursorPos(300, 400)
+	_runLater(rec, monkeypatch, 1)
+	assert _cursor == [300, 400]
+	assert rec._mouseHome is rec._mouseTarget is None
+
+
+def test_shutdown_clears_engine_and_mouse(rec, monkeypatch):
+	eng, key = object(), ("en", "latinOnly")
+	rec._engine, rec._engineKey = eng, key
+	_textInfo(rec, 0).activate()
+	with rec._runLock:
+		done = threading.Event()
+
+		def shutdown():
+			rec.shutdown()
+			done.set()
+
+		worker = threading.Thread(target=shutdown, daemon=True)
+		worker.start()
+		assert done.wait(WAIT)
+		assert rec.isBusy()
+		assert rec._engine is eng and rec._engineKey == key
+		assert rec._mouseHome is rec._mouseTarget is None
+	_runLater(rec, monkeypatch, 1)
+	assert _cursor == [110, 205]
+
+	_textInfo(rec, 5).activate()
+	rec.shutdown()
+	assert rec._engine is rec._engineKey is None
+	assert rec._mouseHome is rec._mouseTarget is None
+	assert not rec.isBusy()
+	_runLater(rec, monkeypatch, 1)
+	assert _cursor == [150, 205]
+
+
 def test_mouse_waits_before_returning(rec, monkeypatch):
 	_textInfo(rec, 0).activate()
 	_runLater(rec, monkeypatch, 0.1)
@@ -584,6 +622,36 @@ def test_click_kinds(rec, monkeypatch, kind, clicks):
 	assert _cursor == [500, 600]
 
 
+def _failThreadStart(self):
+	raise RuntimeError("could not start thread")
+
+
+def test_recognizeImage_releases_lock_if_thread_start_fails(rec, monkeypatch):
+	with monkeypatch.context() as patch:
+		patch.setattr(threading.Thread, "start", _failThreadStart)
+		with pytest.raises(RuntimeError, match="could not start thread"):
+			rec.recognizeImage(b"rgb", None, 1, 1, lambda result: None)
+	assert not rec.isBusy()
+	_FakeEngine.gate.set()
+	done = threading.Event()
+	assert rec.recognizeImage(b"rgb", None, 1, 1, lambda result: done.set())
+	assert done.wait(WAIT)
+	assert not rec.isBusy()
+
+
+def test_recognize_clears_pending_if_thread_start_fails(rec, monkeypatch):
+	ocr = rec.PaddleOcr()
+	with monkeypatch.context() as patch:
+		patch.setattr(threading.Thread, "start", _failThreadStart)
+		with pytest.raises(RuntimeError, match="could not start thread"):
+			ocr.recognize(_pixels(), _imageInfo(), recogUi.onFirstResult)
+	assert ocr.pending() is None
+	_FakeEngine.gate.set()
+	ocr.recognize(_pixels(), _imageInfo(), recogUi.onFirstResult)
+	assert recogUi.done.wait(WAIT)
+	assert [r.data for r in _results()] == [[LINE]]
+
+
 def test_clipboard_image(rec):
 	done = threading.Event()
 	got = []
@@ -592,7 +660,9 @@ def test_clipboard_image(rec):
 		got.append(result)
 		done.set()
 
+	assert not rec.isBusy()
 	assert rec.recognizeImage(b"rgb", None, 1, 1, onDone)
+	assert rec.isBusy()
 	# A second picture while the first one is recognized does not start.
 	assert not rec.recognizeImage(b"rgb", None, 1, 1, onDone)
 	_FakeEngine.gate.set()

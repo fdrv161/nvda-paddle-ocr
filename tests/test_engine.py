@@ -85,6 +85,27 @@ def test_reuse_same_image(reusing):
 	assert reusing.runs == {"strips": 0, "lines": 0}
 
 
+def test_reuse_take_ownership(reusing, monkeypatch):
+	img = np.full((120, 120, 3), 255, np.uint8)
+	reusing.recognize(img, takeOwnership=True)
+	assert reusing._seen.bgr is img
+
+	# The unchanged path should not compute the explicit difference mask.
+	def unexpectedDiff(*args):
+		pytest.fail("Computed a difference mask for an unchanged image")
+
+	with monkeypatch.context() as patch:
+		patch.setattr(engine.np, "not_equal", unexpectedDiff)
+		assert reusing.recognize(img.copy()) == reusing._seen.lines
+	assert reusing._seen.bgr is img
+
+	changed = img.copy()
+	changed[0, 0] = 0
+	reusing.recognize(changed)
+	assert not np.shares_memory(reusing._seen.bgr, changed)
+	np.testing.assert_array_equal(reusing._seen.bgr, changed)
+
+
 def test_reuse_reads_only_changes(reusing):
 	img = np.full((1080, 1920, 3), 255, np.uint8)
 	# One word in each of the three detector strips of a 1080p screen.
@@ -141,6 +162,60 @@ def test_changed_groups():
 	diff[55, 3 * 150] = 1
 	diff[310, 3 * 150] = 1
 	assert engine._changed_groups(old, new, diff) == ([0, 2], [1, 3, 4])
+
+
+def test_changed_groups_large():
+	rng = np.random.default_rng(42)
+	boxes = [
+		(x + int(dx), y + int(dy), x + int(dx + width), y + int(dy + height))
+		for y in range(5, 245, 12)
+		for x in range(5, 165, 10)
+		for dx, dy, width, height in rng.integers([0, 0, 6, 4], [4, 4, 16, 11], (2, 4))
+	]
+	rng.shuffle(boxes)
+	n = len(boxes) // 2
+	diff = np.zeros((256, 180 * 3), dtype=bool)
+	diff[rng.integers(0, 256, 100), rng.integers(0, 180 * 3, 100)] = True
+
+	# Reference: connect every overlapping pair and flood-fill from boxes with changed pixels.
+	neighbors = [[] for _ in boxes]
+	for i, (x0, y0, x1, y1) in enumerate(boxes):
+		for j in range(i + 1, len(boxes)):
+			x2, y2, x3, y3 = boxes[j]
+			if min(x1, x3) > max(x0, x2) and 2 * (min(y1, y3) - max(y0, y2)) >= min(y1 - y0, y3 - y2):
+				neighbors[i].append(j)
+				neighbors[j].append(i)
+	changed = {i for i, (x0, y0, x1, y1) in enumerate(boxes) if diff[y0:y1, 3 * x0 : 3 * x1].any()}
+	pending = list(changed)
+	while pending:
+		for j in neighbors[pending.pop()]:
+			if j not in changed:
+				changed.add(j)
+				pending.append(j)
+	kept = [i for i in range(n) if i not in changed]
+	reread = [i - n for i in range(n, len(boxes)) if i in changed]
+	assert kept and reread
+	assert engine._changed_groups(boxes[:n], boxes[n:], diff) == (kept, reread)
+
+
+def test_ctc_words_drops_padding_word():
+	reader = engine.Reader.__new__(engine.Reader)
+	reader._chars = ["", "a", "b", " ", "c", "d"]
+	reader._latin = np.array([1, 2, 4, 5])
+	reader._cyr = np.array([], dtype=int)
+	# Two pixels per step, with real content ending at step 10. The second word straddles the edge.
+	ids = [1, 2, 0, 3, 0, 0, 0, 0, 0, 4, 5, 3, 5, 0, 0, 0]
+	prob = np.eye(len(reader._chars), dtype=np.float32)[ids]
+	x0, x1 = 10, 30
+	words, _score = reader._ctc_words(prob, batchW=16, resizedW=10, box=(x0, 5, x1, 15))
+	assert [word["text"] for word in words] == ["ab", "cd"]
+	assert words[-1]["x"] + words[-1]["width"] == x1
+	for word in words:
+		left, width, edges = word["x"], word["width"], word["charEdges"]
+		assert x0 <= left < left + width <= x1
+		assert edges[0] == left and edges[-1] == left + width
+		assert edges == sorted(edges)
+		assert len(edges) == len(word["text"]) + 1
 
 
 def test_bgraToBgr():
@@ -472,6 +547,20 @@ def test_clipboard_picture_to_bgr():
 	bgr = engine.rgbToBgr(rgb, alpha, 2, 1)
 	assert bgr.tolist() == [[[0, 0, 255], [255, 255, 255]]]
 	assert engine.rgbToBgr(rgb, None, 2, 1).tolist() == [[[0, 0, 255], [0, 0, 0]]]
+
+
+def test_rgbToBgr_alpha_striped():
+	height, width = 600, 20
+	rng = np.random.default_rng(17)
+	rgb = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+	alpha = rng.integers(0, 256, (height, width, 1), dtype=np.uint8)
+	alpha[511] = 0
+	alpha[512] = 255
+	a = alpha.astype(np.int32)
+	expected = ((rgb * a + 255 * (255 - a) + 127) // 255)[:, :, ::-1].astype(np.uint8)
+	out = engine.rgbToBgr(rgb.tobytes(), alpha.tobytes(), width, height)
+	assert out.dtype == np.uint8 and out.flags["C_CONTIGUOUS"]
+	np.testing.assert_array_equal(out, expected)
 
 
 def test_long_screenshot_keeps_small_text(ocr):
