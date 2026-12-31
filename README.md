@@ -17,6 +17,8 @@ Paddle OCR is an alternative to the built-in Windows OCR (NVDA+R). The add-on us
 
 ## Installation
 
+Install **Paddle OCR** from the NVDA Add-on Store (Tools, Add-on store), or install it manually:
+
 1. Open the [latest release](../../releases/latest) (always the current version) and download the `paddleOcr-x.y.z.nvda-addon` file.
 2. Open it, confirm the installation and restart NVDA.
 3. Assign gestures to the commands, see [Commands and controls](#commands-and-controls).
@@ -65,9 +67,10 @@ The add-on does not connect to the internet. Screenshots, clipboard pictures and
 
 * Icons and interface frames are sometimes recognized as random characters like "x", "o", "+".
 * Short single words made of letters that are the same in both alphabets are sometimes read with the wrong letters.
-* A click in the result window moves the mouse pointer to the word and returns it about 0.3 seconds later. Clicks land correctly only while the recognized window is still in the same place on the screen.
+* A click in the result window moves the mouse pointer to the word and returns it about 0.3 seconds later, unless you move the mouse yourself. Clicks land correctly only while the recognized window is still in the same place on the screen.
 * The place of a character is approximate: now and then NVDA+numpad slash puts the mouse on the neighbouring character. The command follows the cursor of the result window only while the navigator object is in it: after NVDA+numpad multiply (move navigator to mouse) it uses the old place until you press NVDA+numpad minus (move navigator to focus).
 * If a button label takes two lines, each of them is read as a separate line of the result.
+* Clipboard images larger than 40 megapixels are refused to avoid running out of memory.
 
 ## Version history
 
@@ -75,13 +78,13 @@ What's new in each version is on the [releases page](https://github.com/fdrv161/
 
 ## How this add-on was made
 
-The code, tools and tests of this add-on were written by Claude (Anthropic) in Claude Code. Most commits in the history are marked "Co-Authored-By: Claude"; the few that are not are small README and manifest edits I made myself, or changes written by Claude that I committed myself. I am not a programmer and cannot review the Python code myself.
+The code, tools and tests of this add-on are written with AI coding assistants (originally Claude Code, and later other AI models as well). Some commits in the history carry AI co-author trailers, while others were committed by me directly. I am not a programmer and cannot review the Python code myself.
 
-What I did:
+What I do:
 
-* what the add-on can do and how to use it;
-* testing every version with significant changes in NVDA; most fixes come from that;
-* the Russian help (written with AI, then read and edited by me) and its translation into English with AI;
+* decide what the add-on should do and how it should work with NVDA;
+* test every version with significant changes in NVDA; most fixes come from that;
+* write and edit the Russian help (drafted with AI, then read and edited by me) and its English translation with AI.
 
 ## Links and licenses
 
